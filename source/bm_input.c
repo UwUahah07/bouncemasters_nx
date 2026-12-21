@@ -1,45 +1,6 @@
 /* ---------------------------------------------------------------------------
- * bm_input.c -- expose the Switch touchscreen to UnityEngine.Input.
- *
- * Bouncemasters is a touchscreen title. Every interaction is a tap or a drag on
- * a button the game draws itself, so there is nothing to map buttons onto --
- * what it needs is for Input.touchCount / Input.GetTouch / Input.mousePosition
- * to describe the Switch panel.
- *
- * THE PRODUCER ALREADY EXISTS
- * ---------------------------
- * android_native_feed_hid() merges the touchscreen, the stick-driven cursor,
- * gyro aiming and a USB mouse into one stream in render space with a
- * bottom-left origin, and bm_touch.c turns that into per-finger DOWN / MOVE / UP
- * phases. This file is only the consumer: it answers managed queries from
- * bm_touch_poll(). No new input plumbing, no second source of truth.
- *
- * WHY HOOK Input RATHER THAN INJECT MOTIONEVENTS
- * ----------------------------------------------
- * Injecting through android::NewInput::ProcessTouchEvent would be the other
- * route, and killerbean_nx takes it. It needs a per-build native RVA and a
- * correctly shaped MotionEvent. Hooking the managed getters needs neither: the
- * addresses come from the same dump.cs as everything else here, the values are
- * plain scalars, and what the game reads is exactly what we wrote. For a game
- * whose input is entirely touch, the managed layer is where the truth needs to
- * be anyway.
- *
- * BOTH TOUCH AND MOUSE ARE ANSWERED
- * ---------------------------------
- * Unity UI (uGUI) drives its StandaloneInputModule from mousePosition +
- * GetMouseButton when touchSupported is false, and from touch when it is true.
- * Which one a given build uses depends on the EventSystem configuration, which
- * we cannot see from here -- so both are answered consistently from the same
- * finger. A tap is simultaneously "touch 0 in phase Began" and "mouse button 0
- * went down at that position", which is what a real Android device reports too.
- *
- * COORDINATES
- * -----------
- * bm_touch already delivers bottom-left origin in render pixels, which is
- * exactly Unity's screen space. No flip here; if the Y axis ever looks
- * inverted, the bug is in android_native_feed_hid's flip, not in this file.
- *
- * MIT.
+ * bm_input.c -- expose the Switch touchscreen & gamepad to UnityEngine.Input
+ * and OpenBonk's MyInputManager, plus lightweight runtime graphics tuning.
  * ------------------------------------------------------------------------- */
 
 #include <stdint.h>
@@ -59,22 +20,7 @@ uint32_t port_frame_count(void);
 typedef struct { float x, y, z; } V3;
 typedef struct { float x, y; }    V2;
 
-/* UnityEngine.Touch, field offsets straight from dump.cs:
- *   0x00 int      m_FingerId
- *   0x04 Vector2  m_Position
- *   0x0C Vector2  m_RawPosition
- *   0x14 Vector2  m_PositionDelta
- *   0x1C float    m_TimeDelta
- *   0x20 int      m_TapCount
- *   0x24 TouchPhase m_Phase
- *   0x28 TouchType  m_Type
- *   0x2C float    m_Pressure
- *   0x30 float    m_maximumPossiblePressure
- *   0x34 float    m_Radius
- *   0x38 float    m_RadiusVariance
- *   0x3C float    m_AltitudeAngle
- *   0x40 float    m_AzimuthAngle
- * Total 0x44. Laid out explicitly rather than trusting struct packing. */
+/* UnityEngine.Touch (0x44 bytes). */
 typedef struct {
   int32_t fingerId;
   V2      position;
@@ -101,25 +47,8 @@ static bm_touch g_cur[NX_MAX_TOUCH];
 static int      g_n;
 static V2       g_prev_pos[NX_MAX_TOUCH];
 static int      g_prev_valid[NX_MAX_TOUCH];
+static V2       g_last_pos = { 0.0f, 0.0f };
 
-/* Last known pointer position. Held across lift so mousePosition does not snap
- * to the origin the instant a finger leaves -- uGUI reads it on the release
- * frame to decide whether the pointer is still over the button it pressed. */
-static V2 g_last_pos = { 0.0f, 0.0f };
-
-/* Poll the tracker, but advance per-frame bookkeeping only ONCE per frame.
- *
- * Every hook calls refresh(), and uGUI calls several of them per frame --
- * get_touchCount, GetTouch, get_mousePosition, GetMouseButton* all land here.
- * bm_touch_poll itself is non-destructive so repeated reads are safe, but the
- * delta bookkeeping in bmi_GetTouch_fill is NOT: it overwrites g_prev_pos with
- * the current position, so a second GetTouch in the same frame reports a
- * deltaPosition of zero.
- *
- * Touch.get_deltaPosition has 4 call sites in this game, and a drag whose delta
- * randomly reads zero depending on how many times the module polled is exactly
- * the kind of bug that looks like "input is flaky" rather than "input is
- * wrong". Gate on the frame counter. */
 static uint32_t g_last_refresh_frame = 0xffffffffu;
 static int      g_frame_is_new;
 
@@ -131,27 +60,29 @@ static void refresh(void) {
   g_n = bm_touch_poll(g_cur, NX_MAX_TOUCH);
 
 #if DEBUG_LOG
-  /* Prove the path end to end, once each. Silence here was ambiguous for a
-   * whole cycle: "the hooks are installed" told us nothing about whether the
-   * engine ever calls them, or whether anything ever reaches the tracker. */
   {
     static int said_polled, said_touch;
-    if (!said_polled) { said_polled = 1;
-      debugPrintf("[input] first Input poll from the engine "
-                  "(hooks are live)\n"); }
-    if (!said_touch && g_n > 0) { said_touch = 1;
+    if (!said_polled) {
+      said_polled = 1;
+      debugPrintf("[input] first Input poll from the engine (hooks are live)\n");
+    }
+    if (!said_touch && g_n > 0) {
+      said_touch = 1;
       debugPrintf("[input] first finger: n=%d id=%d at %.0f,%.0f phase=%d\n",
                   g_n, g_cur[0].id, (double)g_cur[0].x, (double)g_cur[0].y,
-                  g_cur[0].phase); }
+                  g_cur[0].phase);
+    }
   }
 #endif
-  for (int i = 0; i < g_n; i++)
-    if (g_cur[i].phase != BM_TOUCH_UP) { g_last_pos.x = g_cur[i].x; g_last_pos.y = g_cur[i].y; break; }
+  for (int i = 0; i < g_n; i++) {
+    if (g_cur[i].phase != BM_TOUCH_UP) {
+      g_last_pos.x = g_cur[i].x;
+      g_last_pos.y = g_cur[i].y;
+      break;
+    }
+  }
 }
 
-/* A finger counts as present for touchCount while it is DOWN or MOVE, and also
- * on its single UP frame -- Unity expects to see the finger one last time in
- * phase Ended, and a UI that only handles Ended never fires without it. */
 static int live_count(void) {
   int n = 0;
   for (int i = 0; i < g_n; i++)
@@ -165,19 +96,14 @@ static int32_t bmi_touchCount(void)     { refresh(); return live_count(); }
 static int32_t bmi_touchSupported(void) { return 1; }
 static int32_t bmi_mousePresent(void)   { return 1; }
 
-static void bmi_GetTouch_fill(int32_t index, UTouch *ret);   /* defined below */
+static void bmi_GetTouch_fill(int32_t index, UTouch *ret);
 
-/* The wrapper the game actually calls. Vector3 is an HFA -- three floats back
- * in s0/s1/s2 -- which is exactly what returning this struct by value produces.
- * See bm_managed.h for why the _Injected hook below is not enough. */
 static V3 bmi_mousePosition(void) {
   refresh();
   V3 v; v.x = g_last_pos.x; v.y = g_last_pos.y; v.z = 0.0f;
   return v;
 }
 
-/* Ditto for GetTouch. The 0x44-byte Touch comes back through the indirect-result
- * register x8, which is what the compiler emits for a struct this size. */
 static UTouch bmi_GetTouch(int32_t index) {
   UTouch t;
   bmi_GetTouch_fill(index, &t);
@@ -201,9 +127,6 @@ static void bmi_GetTouch_fill(int32_t index, UTouch *ret) {
   memset(ret, 0, sizeof *ret);
   refresh();
 
-  /* Walk to the index-th live finger rather than indexing g_cur directly:
-   * bm_touch's slots are densified but a NONE can still appear between live
-   * entries, and Unity's index is over live touches only. */
   int seen = 0;
   for (int i = 0; i < g_n; i++) {
     if (g_cur[i].phase == BM_TOUCH_NONE) continue;
@@ -221,8 +144,6 @@ static void bmi_GetTouch_fill(int32_t index, UTouch *ret) {
       ret->positionDelta.x = g_cur[i].x - g_prev_pos[slot].x;
       ret->positionDelta.y = g_cur[i].y - g_prev_pos[slot].y;
     }
-    /* Only on the frame's FIRST poll -- see refresh(). Otherwise a second
-     * GetTouch in the same frame would compare the position against itself. */
     if (g_frame_is_new) {
       g_prev_pos[slot]   = ret->position;
       g_prev_valid[slot] = (g_cur[i].phase != BM_TOUCH_UP);
@@ -231,9 +152,6 @@ static void bmi_GetTouch_fill(int32_t index, UTouch *ret) {
     switch (g_cur[i].phase) {
       case BM_TOUCH_DOWN: ret->phase = UTP_BEGAN; break;
       case BM_TOUCH_UP:   ret->phase = UTP_ENDED; break;
-      /* A finger that has not moved this frame is Stationary, not Moved.
-       * A drag-threshold check that sees Moved every frame starts a drag on a
-       * stationary finger, which makes buttons impossible to press. */
       default:
         ret->phase = (ret->positionDelta.x == 0.0f && ret->positionDelta.y == 0.0f)
                    ? UTP_STATIONARY : UTP_MOVED;
@@ -244,15 +162,12 @@ static void bmi_GetTouch_fill(int32_t index, UTouch *ret) {
     ret->timeDelta   = 1.0f / 60.0f;
     ret->pressure    = 1.0f;
     ret->maxPressure = 1.0f;
-    ret->type        = 0;                  /* TouchType.Direct */
+    ret->type        = 0;
     return;
   }
-  /* Out of range: a zeroed Touch with fingerId -1, which is what Unity's own
-   * bounds failure produces. */
   ret->fingerId = -1;
 }
 
-/* Mouse emulation, same finger. Button 0 only; 1 and 2 are always up. */
 static int32_t bmi_GetMouseButton(int32_t button) {
   if (button != 0) return 0;
   refresh();
@@ -275,11 +190,8 @@ static int32_t bmi_GetMouseButtonUp(int32_t button) {
   return 0;
 }
 
-/* anyKey covers "is the user touching anything at all", which some menus use to
- * skip a splash. anyKeyDown is the edge. */
 static int32_t bmi_anyKey(void)     { refresh(); return bm_touch_any_down(); }
 static int32_t bmi_anyKeyDown(void) { return bmi_GetMouseButtonDown(0); }
-
 
 /* Switch gamepad -> Unity KeyCode mapping for OpenBonk */
 static int keycode_held(int32_t kc) {
@@ -291,14 +203,14 @@ static int keycode_held(int32_t kc) {
   HidAnalogStickState ls = padGetStickPos(&pad, 0);
   const int dz = 8000;
   switch (kc) {
-    case 119: case 273: return ls.y >  dz || (h & HidNpadButton_Up);     /* W / Up */
-    case 115: case 274: return ls.y < -dz || (h & HidNpadButton_Down);   /* S / Down */
-    case 97:  case 276: return ls.x < -dz || (h & HidNpadButton_Left);   /* A / Left */
-    case 100: case 275: return ls.x >  dz || (h & HidNpadButton_Right);  /* D / Right */
-    case 13:  case 101: case 102: return (h & HidNpadButton_A)  != 0;    /* Return/E/F -> A */
-    case 27:  return (h & HidNpadButton_B)  != 0;                        /* Escape -> B (Cancel) */
-    case 32:  return (h & HidNpadButton_ZR) != 0;                        /* Space -> ZR (Jump) */
-    case 304: return (h & HidNpadButton_ZL) != 0;                        /* LShift -> ZL (Slide) */
+    case 119: case 273: return ls.y >  dz || (h & HidNpadButton_Up);            /* W / Up */
+    case 115: case 274: return ls.y < -dz || (h & HidNpadButton_Down);          /* S / Down */
+    case 97:  case 276: return ls.x < -dz || (h & HidNpadButton_Left);          /* A / Left */
+    case 100: case 275: return ls.x >  dz || (h & HidNpadButton_Right);         /* D / Right */
+    case 13:  case 101: case 102: return (h & HidNpadButton_A) != 0;            /* Return/E/F -> A */
+    case 27:  return (h & (HidNpadButton_B | HidNpadButton_Plus)) != 0;         /* Escape -> B / Plus */
+    case 32:  return (h & HidNpadButton_ZR) != 0;                               /* Space  -> ZR (Jump) */
+    case 304: return (h & HidNpadButton_ZL) != 0;                               /* LShift -> ZL (Slide) */
     default:  return 0;
   }
 }
@@ -322,8 +234,7 @@ static int32_t bmi_GetKeyUpInt(int32_t kc) {
   return !v && prev;
 }
 
-
-/* ---- OpenBonk MyInputManager hooks (Left/Right sticks + controller buttons) ---- */
+/* ---- OpenBonk MyInputManager + StandaloneInputModule hooks ---- */
 static PadState g_ob_pad;
 static int g_ob_pad_init = 0;
 static void ob_pad_poll(u64 *held_out, HidAnalogStickState *ls_out, HidAnalogStickState *rs_out) {
@@ -359,7 +270,10 @@ static float bmi_MyInput_GetAxis(void *action_str) {
   if (il2cpp_str_eq(action_str, "Move Horizontal") ||
       il2cpp_str_eq(action_str, "UIHorizontal") ||
       il2cpp_str_eq(action_str, "Horizontal") ||
-      il2cpp_str_eq(action_str, "DPadHorizontal")) {
+      il2cpp_str_eq(action_str, "DPadHorizontal") ||
+      il2cpp_str_eq(action_str, "NativeMoveHorizontal") ||
+      il2cpp_str_eq(action_str, "NativeStickMoveHorizontal") ||
+      il2cpp_str_eq(action_str, "NativeChestHorizontal")) {
     float v = ob_stick_norm(ls.x);
     if (h & HidNpadButton_Right) v =  1.0f;
     if (h & HidNpadButton_Left)  v = -1.0f;
@@ -368,7 +282,9 @@ static float bmi_MyInput_GetAxis(void *action_str) {
   if (il2cpp_str_eq(action_str, "Move Vertical") ||
       il2cpp_str_eq(action_str, "UIVertical") ||
       il2cpp_str_eq(action_str, "Vertical") ||
-      il2cpp_str_eq(action_str, "DPadVertical")) {
+      il2cpp_str_eq(action_str, "DPadVertical") ||
+      il2cpp_str_eq(action_str, "NativeMoveVertical") ||
+      il2cpp_str_eq(action_str, "NativeStickMoveVertical")) {
     float v = ob_stick_norm(ls.y);
     if (h & HidNpadButton_Up)   v =  1.0f;
     if (h & HidNpadButton_Down) v = -1.0f;
@@ -406,7 +322,7 @@ static int ob_action_held(void *action_str, int *slot_out) {
     return (h & HidNpadButton_A) != 0;
   }
   if (il2cpp_str_eq(action_str, "Cancel") || il2cpp_str_eq(action_str, "Back") ||
-      il2cpp_str_eq(action_str, "UICancel")) {
+      il2cpp_str_eq(action_str, "UICancel") || il2cpp_str_eq(action_str, "UIAbort")) {
     if (slot_out) *slot_out = 4;
     return (h & HidNpadButton_B) != 0;
   }
@@ -421,6 +337,7 @@ static int ob_action_held(void *action_str, int *slot_out) {
 
 static uint8_t g_ob_btn_down_prev[8];
 static uint8_t g_ob_btn_up_prev[8];
+static uint8_t g_ui_btn_prev[8];
 
 static int32_t bmi_MyInput_GetButton(void *action_str) {
   return ob_action_held(action_str, NULL);
@@ -441,8 +358,16 @@ static int32_t bmi_MyInput_GetButtonUp(void *action_str) {
   g_ob_btn_up_prev[slot] = (uint8_t)v;
   return !v && prev;
 }
+static int32_t bmi_Input_GetButtonDown(void *action_str) {
+  int slot = -1;
+  int v = ob_action_held(action_str, &slot);
+  if (slot < 0) return 0;
+  int prev = g_ui_btn_prev[slot];
+  g_ui_btn_prev[slot] = (uint8_t)v;
+  return v && !prev;
+}
 
-/* Graphics quality overrides and opportunistic CPU boost during load stalls. */
+/* ---- Lightweight QualitySettings overrides + load-time CPU boost ---- */
 typedef void *(*il2cpp_resolve_icall_fn)(const char *name);
 static il2cpp_resolve_icall_fn g_resolve_icall = NULL;
 
@@ -540,8 +465,6 @@ int bm_input_install(so_module *il2cpp) {
   n += bm_managed_hook(il2cpp, "Input.get_anyKeyDown",
                        BMM_RVA_Input_get_anyKeyDown,             g_akd,  (void *)&bmi_anyKeyDown);
 
-  /* THE TWO THAT MATTER. The game calls these directly; the _Injected pair
-     above have zero call sites in this build. */
   n += bm_managed_hook(il2cpp, "Input.get_mousePosition  [REAL]",
                        BMM_RVA_Input_get_mousePosition, g_mp2, (void *)&bmi_mousePosition);
   n += bm_managed_hook(il2cpp, "Input.GetTouch           [REAL]",
@@ -553,6 +476,7 @@ int bm_input_install(so_module *il2cpp) {
   n += bm_managed_hook(il2cpp, "Input.GetKeyInt",     BMM_RVA_Input_GetKeyInt,     g_gki, (void *)&bmi_GetKeyInt);
   n += bm_managed_hook(il2cpp, "Input.GetKeyDownInt", BMM_RVA_Input_GetKeyDownInt, g_gkd, (void *)&bmi_GetKeyDownInt);
   n += bm_managed_hook(il2cpp, "Input.GetKeyUpInt",   BMM_RVA_Input_GetKeyUpInt,   g_gku, (void *)&bmi_GetKeyUpInt);
+
   static const uint32_t g_mia [3] = BMM_G3_MyInput_GetAxis;
   static const uint32_t g_mib [3] = BMM_G3_MyInput_GetButton;
   static const uint32_t g_mibd[3] = BMM_G3_MyInput_GetButtonDown;
@@ -562,6 +486,25 @@ int bm_input_install(so_module *il2cpp) {
   n += bm_managed_hook(il2cpp, "MyInputManager.GetButtonDown", BMM_RVA_MyInput_GetButtonDown, g_mibd, (void *)&bmi_MyInput_GetButtonDown);
   n += bm_managed_hook(il2cpp, "MyInputManager.GetButtonUp",   BMM_RVA_MyInput_GetButtonUp,   g_mibu, (void *)&bmi_MyInput_GetButtonUp);
 
+  /* Unity UI StandaloneInputModule (via BaseInput) calls these directly. */
+  static const uint32_t g_iar[3] = { 0x14000001u, 0xd10143ffu, 0xf9001bfeu };
+  static const uint32_t g_ibd[3] = { 0x14000001u, 0xd10143ffu, 0xf9001bfeu };
+  n += bm_managed_hook(il2cpp, "Input.GetAxisRaw",    0x035d8b78u, g_iar, (void *)&bmi_MyInput_GetAxis);
+  n += bm_managed_hook(il2cpp, "Input.GetButtonDown", 0x035d8ce8u, g_ibd, (void *)&bmi_Input_GetButtonDown);
+
+  /* OpenBonk hardcodes MyInputManager.IsUsingController() to return false.
+   * Patch only its first instruction (4 bytes): mov w0, wzr -> mov w0, #1. */
+  {
+    uint32_t *p = (uint32_t *)((uintptr_t)il2cpp->load_virtbase + 0x01b16dc4u);
+    if (p[0] == 0x2a1f03e0u && p[1] == 0xd65f03c0u) {
+      static const uint32_t mov_w0_1 = 0x52800020u;
+      if (so_patch_code(p, &mov_w0_1, sizeof(mov_w0_1)) == 0) {
+        debugPrintf("[input] patched MyInputManager.IsUsingController -> true\n");
+        n++;
+      }
+    }
+  }
+
   g_resolve_icall = (il2cpp_resolve_icall_fn)so_try_find_addr_rx(il2cpp, "il2cpp_resolve_icall");
   static const uint32_t g_qs[3] = { 0xf81e0ffeu, 0xa9014ff4u, 0xd0004c94u };
   n += bm_managed_hook(il2cpp, "QualitySettings.set_shadows",        0x03564ca4u, g_qs, (void *)&bmi_set_shadows);
@@ -569,7 +512,7 @@ int bm_input_install(so_module *il2cpp) {
   n += bm_managed_hook(il2cpp, "QualitySettings.set_softParticles",  0x03564dccu, g_qs, (void *)&bmi_set_softParticles);
   n += bm_managed_hook(il2cpp, "QualitySettings.set_antiAliasing",   0x03564e44u, g_qs, (void *)&bmi_set_antiAliasing);
 
-  debugPrintf("[input] %d/19 Input accessors hooked (touch + mouse emulation)\n", n);
+  debugPrintf("[input] %d hooks/patches installed (touch + gamepad + menu UI + gfx opt)\n", n);
   if (n == 0)
     debugPrintf("[input] NONE installed -- the game will be unplayable. Regenerate\n"
                 "        bm_managed.h from a dump.cs matching THIS libil2cpp.\n");
