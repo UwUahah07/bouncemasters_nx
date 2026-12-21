@@ -90,6 +90,38 @@ static int live_count(void) {
   return n;
 }
 
+/* ------------------------------------------------------------ gamepad state */
+/* Sampled ONCE per frame so every GetButtonDown / GetKeyDownInt caller in the
+ * same frame sees the exact same press edge without stealing it from others. */
+
+static PadState            g_ob_pad;
+static int                 g_ob_pad_init = 0;
+static uint32_t            g_ob_last_frame = 0xffffffffu;
+static u64                 g_ob_held = 0;
+static u64                 g_ob_prev = 0;
+static u64                 g_ob_down = 0;
+static u64                 g_ob_up   = 0;
+static HidAnalogStickState g_ob_ls   = {0};
+static HidAnalogStickState g_ob_rs   = {0};
+
+static void ob_pad_sync(void) {
+  if (!g_ob_pad_init) {
+    padInitializeDefault(&g_ob_pad);
+    g_ob_pad_init = 1;
+  }
+  uint32_t f = port_frame_count();
+  if (f == g_ob_last_frame) return;
+  g_ob_last_frame = f;
+
+  padUpdate(&g_ob_pad);
+  g_ob_prev = g_ob_held;
+  g_ob_held = padGetButtons(&g_ob_pad);
+  g_ob_down = g_ob_held & ~g_ob_prev;
+  g_ob_up   = ~g_ob_held & g_ob_prev;
+  g_ob_ls   = padGetStickPos(&g_ob_pad, 0);
+  g_ob_rs   = padGetStickPos(&g_ob_pad, 1);
+}
+
 /* ------------------------------------------------------------------ hooks */
 
 static int32_t bmi_touchCount(void)     { refresh(); return live_count(); }
@@ -193,58 +225,49 @@ static int32_t bmi_GetMouseButtonUp(int32_t button) {
 static int32_t bmi_anyKey(void)     { refresh(); return bm_touch_any_down(); }
 static int32_t bmi_anyKeyDown(void) { return bmi_GetMouseButtonDown(0); }
 
-/* Switch gamepad -> Unity KeyCode mapping for OpenBonk */
-static int keycode_held(int32_t kc) {
-  static PadState pad;
-  static int inited = 0;
-  if (!inited) { padInitializeDefault(&pad); inited = 1; }
-  padUpdate(&pad);
-  u64 h = padGetButtons(&pad);
-  HidAnalogStickState ls = padGetStickPos(&pad, 0);
-  const int dz = 8000;
+/* Switch gamepad -> Unity KeyCode mapping (edge-safe across multiple callers) */
+static u64 keycode_mask(int32_t kc) {
   switch (kc) {
-    case 119: case 273: return ls.y >  dz || (h & HidNpadButton_Up);            /* W / Up */
-    case 115: case 274: return ls.y < -dz || (h & HidNpadButton_Down);          /* S / Down */
-    case 97:  case 276: return ls.x < -dz || (h & HidNpadButton_Left);          /* A / Left */
-    case 100: case 275: return ls.x >  dz || (h & HidNpadButton_Right);         /* D / Right */
-    case 13:  case 101: case 102: return (h & HidNpadButton_A) != 0;            /* Return/E/F -> A */
-    case 27:  return (h & (HidNpadButton_B | HidNpadButton_Plus)) != 0;         /* Escape -> B / Plus */
-    case 32:  return (h & HidNpadButton_ZR) != 0;                               /* Space  -> ZR (Jump) */
-    case 304: return (h & HidNpadButton_ZL) != 0;                               /* LShift -> ZL (Slide) */
+    case 119: case 273: return HidNpadButton_Up;                         /* W / Up */
+    case 115: case 274: return HidNpadButton_Down;                       /* S / Down */
+    case 97:  case 276: return HidNpadButton_Left;                       /* A / Left */
+    case 100: case 275: return HidNpadButton_Right;                      /* D / Right */
+    case 13:  case 101: case 102: return HidNpadButton_A;                /* Return/E/F -> A */
+    case 27:  return HidNpadButton_B | HidNpadButton_Plus;               /* Escape -> B / Plus */
+    case 32:  return HidNpadButton_ZR;                                   /* Space  -> ZR (Jump) */
+    case 304: return HidNpadButton_ZL;                                   /* LShift -> ZL (Slide) */
     default:  return 0;
   }
 }
 
-static uint8_t g_kc_prev[512];
+static int keycode_stick_held(int32_t kc, HidAnalogStickState ls) {
+  const int dz = 8000;
+  switch (kc) {
+    case 119: case 273: return ls.y >  dz;
+    case 115: case 274: return ls.y < -dz;
+    case 97:  case 276: return ls.x < -dz;
+    case 100: case 275: return ls.x >  dz;
+    default:  return 0;
+  }
+}
+
 static int32_t bmi_GetKeyInt(int32_t kc) {
-  int v = keycode_held(kc);
-  if (kc >= 0 && kc < 512) g_kc_prev[kc] = (uint8_t)v;
-  return v;
+  ob_pad_sync();
+  u64 m = keycode_mask(kc);
+  return ((g_ob_held & m) != 0) || keycode_stick_held(kc, g_ob_ls);
 }
 static int32_t bmi_GetKeyDownInt(int32_t kc) {
-  int v = keycode_held(kc);
-  int prev = (kc >= 0 && kc < 512) ? g_kc_prev[kc] : 0;
-  if (kc >= 0 && kc < 512) g_kc_prev[kc] = (uint8_t)v;
-  return v && !prev;
+  ob_pad_sync();
+  u64 m = keycode_mask(kc);
+  return (g_ob_down & m) != 0;
 }
 static int32_t bmi_GetKeyUpInt(int32_t kc) {
-  int v = keycode_held(kc);
-  int prev = (kc >= 0 && kc < 512) ? g_kc_prev[kc] : 0;
-  if (kc >= 0 && kc < 512) g_kc_prev[kc] = (uint8_t)v;
-  return !v && prev;
+  ob_pad_sync();
+  u64 m = keycode_mask(kc);
+  return (g_ob_up & m) != 0;
 }
 
 /* ---- OpenBonk MyInputManager + StandaloneInputModule hooks ---- */
-static PadState g_ob_pad;
-static int g_ob_pad_init = 0;
-static void ob_pad_poll(u64 *held_out, HidAnalogStickState *ls_out, HidAnalogStickState *rs_out) {
-  if (!g_ob_pad_init) { padInitializeDefault(&g_ob_pad); g_ob_pad_init = 1; }
-  padUpdate(&g_ob_pad);
-  if (held_out) *held_out = padGetButtons(&g_ob_pad);
-  if (ls_out)   *ls_out   = padGetStickPos(&g_ob_pad, 0);
-  if (rs_out)   *rs_out   = padGetStickPos(&g_ob_pad, 1);
-}
-
 static int il2cpp_str_eq(void *s, const char *ascii) {
   if (!s || !ascii) return 0;
   int32_t len = *(const int32_t *)((const uint8_t *)s + 0x10);
@@ -265,8 +288,7 @@ static float ob_stick_norm(int32_t v) {
 }
 
 static float bmi_MyInput_GetAxis(void *action_str) {
-  u64 h = 0; HidAnalogStickState ls = {0}, rs = {0};
-  ob_pad_poll(&h, &ls, &rs);
+  ob_pad_sync();
   if (il2cpp_str_eq(action_str, "Move Horizontal") ||
       il2cpp_str_eq(action_str, "UIHorizontal") ||
       il2cpp_str_eq(action_str, "Horizontal") ||
@@ -274,9 +296,9 @@ static float bmi_MyInput_GetAxis(void *action_str) {
       il2cpp_str_eq(action_str, "NativeMoveHorizontal") ||
       il2cpp_str_eq(action_str, "NativeStickMoveHorizontal") ||
       il2cpp_str_eq(action_str, "NativeChestHorizontal")) {
-    float v = ob_stick_norm(ls.x);
-    if (h & HidNpadButton_Right) v =  1.0f;
-    if (h & HidNpadButton_Left)  v = -1.0f;
+    float v = ob_stick_norm(g_ob_ls.x);
+    if (g_ob_held & HidNpadButton_Right) v =  1.0f;
+    if (g_ob_held & HidNpadButton_Left)  v = -1.0f;
     return v;
   }
   if (il2cpp_str_eq(action_str, "Move Vertical") ||
@@ -285,86 +307,55 @@ static float bmi_MyInput_GetAxis(void *action_str) {
       il2cpp_str_eq(action_str, "DPadVertical") ||
       il2cpp_str_eq(action_str, "NativeMoveVertical") ||
       il2cpp_str_eq(action_str, "NativeStickMoveVertical")) {
-    float v = ob_stick_norm(ls.y);
-    if (h & HidNpadButton_Up)   v =  1.0f;
-    if (h & HidNpadButton_Down) v = -1.0f;
+    float v = ob_stick_norm(g_ob_ls.y);
+    if (g_ob_held & HidNpadButton_Up)   v =  1.0f;
+    if (g_ob_held & HidNpadButton_Down) v = -1.0f;
     return v;
   }
   if (il2cpp_str_eq(action_str, "Look Horizontal") ||
       il2cpp_str_eq(action_str, "ControllerLookHorizontal")) {
-    return ob_stick_norm(rs.x);
+    return ob_stick_norm(g_ob_rs.x);
   }
   if (il2cpp_str_eq(action_str, "Look Vertical") ||
       il2cpp_str_eq(action_str, "ControllerLookVertical")) {
-    return -ob_stick_norm(rs.y);
+    return -ob_stick_norm(g_ob_rs.y);
   }
   return 0.0f;
 }
 
-static int ob_action_held(void *action_str, int *slot_out) {
-  u64 h = 0;
-  ob_pad_poll(&h, NULL, NULL);
-  if (il2cpp_str_eq(action_str, "Jump")) {
-    if (slot_out) *slot_out = 0;
-    return (h & HidNpadButton_ZR) != 0;
-  }
-  if (il2cpp_str_eq(action_str, "Interact")) {
-    if (slot_out) *slot_out = 1;
-    return (h & HidNpadButton_A) != 0;
-  }
-  if (il2cpp_str_eq(action_str, "Pause")) {
-    if (slot_out) *slot_out = 2;
-    return (h & HidNpadButton_Plus) != 0;
-  }
+static u64 ob_action_mask(void *action_str) {
+  if (il2cpp_str_eq(action_str, "Jump"))
+    return HidNpadButton_ZR;
+  if (il2cpp_str_eq(action_str, "Interact"))
+    return HidNpadButton_A;
+  if (il2cpp_str_eq(action_str, "Pause"))
+    return HidNpadButton_Plus;
   if (il2cpp_str_eq(action_str, "Confirm") || il2cpp_str_eq(action_str, "Submit") ||
-      il2cpp_str_eq(action_str, "UISubmit")) {
-    if (slot_out) *slot_out = 3;
-    return (h & HidNpadButton_A) != 0;
-  }
+      il2cpp_str_eq(action_str, "UISubmit"))
+    return HidNpadButton_A;
   if (il2cpp_str_eq(action_str, "Cancel") || il2cpp_str_eq(action_str, "Back") ||
-      il2cpp_str_eq(action_str, "UICancel") || il2cpp_str_eq(action_str, "UIAbort")) {
-    if (slot_out) *slot_out = 4;
-    return (h & HidNpadButton_B) != 0;
-  }
+      il2cpp_str_eq(action_str, "UICancel") || il2cpp_str_eq(action_str, "UIAbort"))
+    return HidNpadButton_B;
   if (il2cpp_str_eq(action_str, "Ability") || il2cpp_str_eq(action_str, "Dash") ||
-      il2cpp_str_eq(action_str, "Slide")   || il2cpp_str_eq(action_str, "Crouch")) {
-    if (slot_out) *slot_out = 5;
-    return (h & HidNpadButton_ZL) != 0;
-  }
-  if (slot_out) *slot_out = -1;
+      il2cpp_str_eq(action_str, "Slide")   || il2cpp_str_eq(action_str, "Crouch"))
+    return HidNpadButton_ZL;
   return 0;
 }
 
-static uint8_t g_ob_btn_down_prev[8];
-static uint8_t g_ob_btn_up_prev[8];
-static uint8_t g_ui_btn_prev[8];
-
 static int32_t bmi_MyInput_GetButton(void *action_str) {
-  return ob_action_held(action_str, NULL);
+  ob_pad_sync();
+  u64 m = ob_action_mask(action_str);
+  return (g_ob_held & m) != 0;
 }
 static int32_t bmi_MyInput_GetButtonDown(void *action_str) {
-  int slot = -1;
-  int v = ob_action_held(action_str, &slot);
-  if (slot < 0) return 0;
-  int prev = g_ob_btn_down_prev[slot];
-  g_ob_btn_down_prev[slot] = (uint8_t)v;
-  return v && !prev;
+  ob_pad_sync();
+  u64 m = ob_action_mask(action_str);
+  return (g_ob_down & m) != 0;
 }
 static int32_t bmi_MyInput_GetButtonUp(void *action_str) {
-  int slot = -1;
-  int v = ob_action_held(action_str, &slot);
-  if (slot < 0) return 0;
-  int prev = g_ob_btn_up_prev[slot];
-  g_ob_btn_up_prev[slot] = (uint8_t)v;
-  return !v && prev;
-}
-static int32_t bmi_Input_GetButtonDown(void *action_str) {
-  int slot = -1;
-  int v = ob_action_held(action_str, &slot);
-  if (slot < 0) return 0;
-  int prev = g_ui_btn_prev[slot];
-  g_ui_btn_prev[slot] = (uint8_t)v;
-  return v && !prev;
+  ob_pad_sync();
+  u64 m = ob_action_mask(action_str);
+  return (g_ob_up & m) != 0;
 }
 
 /* ---- Lightweight QualitySettings overrides + load-time CPU boost ---- */
@@ -490,7 +481,7 @@ int bm_input_install(so_module *il2cpp) {
   static const uint32_t g_iar[3] = { 0x14000001u, 0xd10143ffu, 0xf9001bfeu };
   static const uint32_t g_ibd[3] = { 0x14000001u, 0xd10143ffu, 0xf9001bfeu };
   n += bm_managed_hook(il2cpp, "Input.GetAxisRaw",    0x035d8b78u, g_iar, (void *)&bmi_MyInput_GetAxis);
-  n += bm_managed_hook(il2cpp, "Input.GetButtonDown", 0x035d8ce8u, g_ibd, (void *)&bmi_Input_GetButtonDown);
+  n += bm_managed_hook(il2cpp, "Input.GetButtonDown", 0x035d8ce8u, g_ibd, (void *)&bmi_MyInput_GetButtonDown);
 
   /* OpenBonk hardcodes MyInputManager.IsUsingController() to return false.
    * Patch only its first instruction (4 bytes): mov w0, wzr -> mov w0, #1. */
